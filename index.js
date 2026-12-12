@@ -20,8 +20,8 @@ try {
         applyTheme(state.theme);
         mount();
     };
-    const viewer = createDiffViewer({ getContext, eventSource, eventTypes: event_types });
-    const cleaner = createMessageCleaner({ getContext, getState: () => state, eventSource, eventTypes: event_types, notify, onChange: viewer.refresh });
+    const cleaner = createMessageCleaner({ getContext, getState: () => state, eventSource, eventTypes: event_types, notify, onChange: () => viewer.refresh() });
+    const viewer = createDiffViewer({ getContext, eventSource, eventTypes: event_types, restoreOriginal: cleaner.restoreOriginal, notify });
     const ui = createUI({ state, save, notify, cleanRecent: cleaner.cleanRecent, showComparison: viewer.open });
     const mount = () => {
         const menu = document.getElementById('extensionsMenu');

@@ -78,6 +78,30 @@ test('multiline literals and replacements survive JSON round trips', () => {
     const first=importPreset([group(rule(['甲\n乙'],['丙\n丁','']))]).preset;
     assert.deepEqual(exportPreset(importPreset(exportPreset(first)).preset),exportPreset(first));
 });
+test('a blank Lite export round-trips while ambiguous empty input is rejected', () => {
+    const empty = exportPreset({ name: '空白预设', rules: [] });
+    assert.deepEqual(exportPreset(importPreset(empty).preset), empty);
+    for (const payload of [[], { rules: [] }, { rules: [{}] }, { groups: [{ subRules: '错误' }] }]) {
+        assert.throws(() => importPreset(payload));
+    }
+    assert.deepEqual(importPreset([group()]).preset.rules[0].subRules, []);
+});
+test('import rejects invalid replacement data with its original location, including after an AI rule', () => {
+    for (const value of ['乙', null, 1, {}, ['乙', false]]) {
+        const payload = [group(rule(['一'])), group({ rewriteMode: 'ai' }, rule(['甲'], value))];
+        assert.throws(() => importPreset(payload), /第 2 组、第 2 条.*替换内容/);
+    }
+    const legacy = importPreset([{ targets: ['甲'] }]).preset;
+    assert.deepEqual(legacy.rules[0].subRules[0].replacements, []);
+    const broken = exportPreset(legacy);
+    delete broken.rules[0].subRules[0].replacements;
+    assert.throws(() => importPreset(broken), /第 1 组、第 1 条.*替换内容/);
+    assert.throws(() => importPreset({ first: group(), second: { targets: '甲' } }), /第 2 组、第 1 条/);
+    assert.throws(() => importPreset([group(rule(['甲', 2]))]), /第 1 组、第 1 条.*匹配内容/);
+    assert.throws(() => importPreset([group(rule(['['], [], 'regex', false))]), /第 1 组、第 1 条.*表达式/);
+    assert.throws(() => importPreset([group(rule(['甲'], [], 'unknown'))]), /未知的匹配方式/);
+    assert.throws(() => importPreset({ 0: group(), 1: null }), /第 2 个分组/);
+});
 test('own settings are independent and preset names stay unique', () => {
     const empty = createState();
     assert.deepEqual(empty, { version: 1, enabled: true, showInMagicWand: true, manualCleanLimit: null, theme: 'default', activePresetId: null, presets: [] });

@@ -23,7 +23,7 @@ body{display:block;overflow:auto;min-height:100vh}#extensionsMenu{position:absol
 const host=`
 class Events{constructor(){this.listeners=new Map()}on(k,f){if(!this.listeners.has(k))this.listeners.set(k,[]);this.listeners.get(k).push(f)}removeListener(k,f){this.listeners.set(k,this.listeners.get(k).filter(x=>x!==f))}async emit(k,...args){for(const f of [...(this.listeners.get(k)||[])])await f(...args)}}
 export const extension_settings=JSON.parse(sessionStorage.getItem('settings')||'{"ultimate_purifier_ai_rewrite":{"untouched":true}}');
-export const eventSource=new Events();export const event_types=Object.fromEntries(['APP_READY','GENERATION_STARTED','GENERATION_ENDED','GENERATION_STOPPED','MESSAGE_RECEIVED','CHARACTER_MESSAGE_RENDERED','MESSAGE_EDITED','MESSAGE_UPDATED','MESSAGE_SWIPED','CHAT_CHANGED'].map(k=>[k,k]));
+export const eventSource=new Events();export const event_types=Object.fromEntries(['APP_READY','GENERATION_STARTED','GENERATION_ENDED','GENERATION_STOPPED','MESSAGE_RECEIVED','CHARACTER_MESSAGE_RENDERED','MESSAGE_EDITED','MESSAGE_UPDATED','MESSAGE_SWIPED','MESSAGE_DELETED','MESSAGE_SWIPE_DELETED','CHAT_CHANGED'].map(k=>[k,k]));
 export const saveSettingsDebounced=()=>sessionStorage.setItem('settings',JSON.stringify(extension_settings));
 const ctx={chat:JSON.parse(sessionStorage.getItem('chat')||'[]'),chatId:'fixture',updateMessageBlock(index,message){window.__updates++;let node=document.querySelector('#chat .mes[mesid="'+index+'"]');if(!node){node=document.createElement('div');node.className='mes';node.setAttribute('mesid',index);node.innerHTML='<div class="mes_buttons"><div class="mes_button extraMesButtonsHint">⋯</div><div class="mes_button mes_edit">✎</div></div><div class="mes_text"></div>';document.querySelector('#chat').append(node)}node.querySelector('.mes_text').textContent=message.mes},async saveChat(){window.__saves++;sessionStorage.setItem('chat',JSON.stringify(ctx.chat))}};
 export const getContext=()=>ctx;window.__saves=0;window.__updates=0;window.__notices=[];
@@ -33,7 +33,9 @@ window.__host={ctx,eventSource,event_types,extension_settings};ctx.chat.forEach(
 `;
 const browser=await chromium.launch({headless:true,executablePath:process.env.VRL_TEST_CHROME||undefined});
 const page=await browser.newPage({viewport:{width:1360,height:960},deviceScaleFactor:1});
-const errors=[], checks=[];page.on('pageerror',error=>errors.push(error.message));page.on('dialog',dialog=>dialog.accept());
+const errors=[], checks=[];page.on('pageerror',error=>errors.push(error.message));
+let acceptDialog = true;
+page.on('dialog', dialog => acceptDialog ? dialog.accept() : dialog.dismiss());
 const serve=async route=>{
     const pathname=new URL(route.request().url()).pathname;
     if(pathname==='/')return route.fulfill({contentType:'text/html',body:fixture});
@@ -56,6 +58,124 @@ const preferences = page.getByRole('dialog', { name: '设置', exact: true });
 const wandSwitch = preferences.getByRole('switch', { name: '显示在魔法棒' });
 const floorCount = preferences.getByRole('spinbutton', { name: '手动净化楼层数' });
 const savePreferences = () => preferences.getByRole('button', { name: '保存', exact: true }).click();
+
+async function checkPresetEditing() {
+    const upload = async payload => {
+        const before = await page.evaluate(() => window.__notices.length);
+        await page.locator('#vrl-file').setInputFiles({
+            name: '测试.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(payload)),
+        });
+        await page.waitForFunction(previous => window.__notices.length > previous, before);
+        return page.evaluate(() => window.__notices.at(-1));
+    };
+    await click('new-preset');
+    await nameDialog().getByRole('button', { name: '保存', exact: true }).click();
+    const download = page.waitForEvent('download');
+    await click('export');
+    const empty = JSON.parse(fs.readFileSync(await (await download).path(), 'utf8'));
+    const imported = await upload(empty);
+    check('an exported blank preset can be imported again', imported.kind === 'success' && (await settings()).presets.at(-1).rules.length === 0);
+    const beforeInvalid = await settings();
+    const invalid = await upload({ rules: [{ subRules: [
+        { targets: ['保留'], replacements: ['文本'] }, { targets: ['甲'], replacements: '错误格式' },
+    ] }] });
+    check('a malformed replacement reports its position and never becomes a deletion',
+        invalid.kind === 'error' && invalid.message.includes('第 1 组、第 2 条') && JSON.stringify(await settings()) === JSON.stringify(beforeInvalid));
+
+    const rules = Array.from({ length: 82 }, (_, i) => ({ targets: ['词汇' + i], replacements: ['候选' + i] }));
+    rules[0].mode = 'regex';
+    await upload({ rules: [{ name: '测试组', subRules: rules }] });
+    await click('search');
+    const search = page.locator('#vrl-search');
+    await search.fill('词汇');
+    const rows = page.locator('.vrl-rule-row');
+    check('broad searches initially render only the first 40 matches', await rows.count() === 40);
+    await click('more-results');
+    await click('more-results');
+    check('all matching rules can be revealed', await rows.count() === 82);
+    await search.fill('候选81');
+    check('a specific search finds rules beyond the first page', await rows.count() === 1 && (await rows.innerText()).includes('词汇81'));
+    await search.fill('词汇0');
+    await click('edit-rule');
+    const targets = ruleDialog().locator('[name=targets]');
+    const replacements = ruleDialog().locator('[name=replacements]');
+    const save = ruleDialog().getByRole('button', { name: '保存规则' });
+    await targets.fill('[');
+    await replacements.fill('误填');
+    await save.click();
+    await ruleDialog().locator('#vrl-rule-error').waitFor();
+    await targets.fill('修正词');
+    await replacements.fill('候选0');
+    await save.click();
+    const edited = (await settings()).presets.at(-1).rules[0].subRules[0];
+    check('a failed submission cannot leak an earlier replacement into a corrected rule',
+        edited.targets[0] === '修正词' && edited.replacements[0] === '候选0');
+    check('the old search term disappears after editing', await rows.count() === 0);
+    await search.fill('修正词');
+    await click('edit-rule');
+    await targets.fill('[');
+    await save.click();
+    await targets.fill('修正词');
+    await save.click();
+    check('reverting an invalid pattern to the saved pattern succeeds', !await ruleDialog().isVisible());
+    await click('clear-search');
+    await click('search');
+}
+
+async function checkComparisonActions() {
+    await click('close');
+    await page.evaluate(async () => {
+        const { ctx, eventSource, event_types } = window.__host;
+        document.querySelector('#chat').replaceChildren();
+        ctx.chat = [{ is_user: true, mes: '上一条消息' }, ...['甲', '乙', '丙'].map(text => {
+            const record = { version: 1, before: '原文' + text, after: text, branch: 'swipe:0', changes: 1 };
+            const extra = { veridis_lite: record };
+            return { mes: text, extra, swipe_id: 0, swipes: [text, '另一候选'], swipe_info: [{ extra: structuredClone(extra) }, { extra: {} }] };
+        })];
+        ctx.chat.forEach((message, index) => ctx.updateMessageBlock(index, message));
+        await eventSource.emit(event_types.CHAT_CHANGED);
+    });
+    const eye = index => page.locator(`#chat .mes[mesid="${index}"] .vrl-diff-message`);
+    await eye(1).waitFor();
+    await page.evaluate(async () => {
+        const { ctx, eventSource, event_types } = window.__host;
+        ctx.chat.shift();
+        document.querySelector('#chat .mes').remove();
+        document.querySelectorAll('#chat .mes').forEach((node, index) => node.setAttribute('mesid', index));
+        await eventSource.emit(event_types.MESSAGE_DELETED, ctx.chat.length);
+    });
+    await eye(0).click();
+    const modal = page.locator('.vrl-diff-dialog');
+    const restore = modal.getByRole('button', { name: '恢复原文' });
+    await modal.locator('.vrl-diff-body del').first().waitFor();
+    check('the comparison follows the current message after renumbering',
+        await modal.locator('select').inputValue() === '0' && (await modal.locator('.vrl-diff-body').innerText()).includes('甲'));
+    const before = await page.evaluate(() => window.__saves);
+    acceptDialog = false;
+    await restore.click();
+    acceptDialog = true;
+    check('cancelling restoration leaves the message and comparison intact',
+        await modal.isVisible() && await page.evaluate(saves => window.__host.ctx.chat[0].mes === '甲' && window.__saves === saves, before));
+    await restore.click();
+    await modal.waitFor({ state: 'hidden' });
+    await eye(0).waitFor({ state: 'detached' });
+    check('restoring from the comparison writes only the selected Swipe and removes its eye', await page.evaluate(saves => {
+        const [first, second] = JSON.parse(sessionStorage.getItem('chat'));
+        return window.__saves === saves + 1 && first.mes === '原文甲' && first.swipes[0] === first.mes
+            && first.swipes[1] === '另一候选' && !first.extra.veridis_lite && second.mes === '乙';
+    }, before));
+    await eye(1).focus();
+    await page.keyboard.press('Enter');
+    await modal.locator('.vrl-diff-body del').first().waitFor();
+    await page.evaluate(async () => {
+        const { ctx, eventSource, event_types } = window.__host;
+        ctx.chat[1].mes += '手动修改';
+        await eventSource.emit(event_types.MESSAGE_EDITED, 1);
+    });
+    await modal.locator('.vrl-diff-notice').waitFor();
+    check('the restore button becomes unavailable after a manual edit', await restore.isDisabled());
+    await modal.locator('[data-close]').click();
+}
 
 try{
     await page.goto('http://veridis-lite.test/');await page.locator('#vrl-settings .vrl-settings-entry').waitFor();
@@ -342,6 +462,10 @@ try{
     await touch.locator('.vrl-diff-body del').first().waitFor();
     const touchDiff=await touch.locator('.vrl-diff-dialog').evaluate(node=>{const b=node.getBoundingClientRect();return b.left===0&&Math.round(b.right)===innerWidth&&Math.round(b.bottom)===innerHeight});
     check('the comparison window is full-screen on a phone',touchDiff);
+    check('the restore control is accessible on a touch phone', await touch.locator('.vrl-diff-dialog [data-restore]').evaluate(button => {
+        const box = button.getBoundingClientRect();
+        return !button.disabled && box.left >= 0 && box.right <= innerWidth && box.height >= 36;
+    }));
     await touch.screenshot({path:path.join(output,'touch-comparison.png')});
     await touch.locator('.vrl-diff-dialog [data-close]').tap();
     await touch.locator('.vrl-main-dialog [data-action="settings"]').tap();
@@ -349,6 +473,9 @@ try{
     check('settings fit a touch phone',await touchSettings.evaluate(node=>{const b=node.getBoundingClientRect();return b.left>=0&&b.right<=innerWidth&&b.top>=0&&b.bottom<=innerHeight}));
     await touch.screenshot({path:path.join(output,'touch-settings.png')});
     await phone.close();
+    await page.locator('#vrl-launcher').click();
+    await checkPresetEditing();
+    await checkComparisonActions();
     check('no uncaught browser errors',errors.length===0);
     console.log(JSON.stringify({checks:checks.length,results:checks,errors,scope:'headless Chromium; real extension source; simulated host and storage; no model calls or desktop control'},null,2));
 }finally{

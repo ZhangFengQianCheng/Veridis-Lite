@@ -23,6 +23,15 @@ export function getHistory(message, branch = branchOf(message)) {
     return record?.version === 1 && (record.branch === branch.key || belongsToSlot) && typeof record.before === 'string' && typeof record.after === 'string'
         ? record : null;
 }
+// A renderer can append protected data after cleanup. Ordinary appended prose is an edit.
+export function originalText(text, history) {
+    if (!history) return null;
+    if (text === history.after) return history.before;
+    if (!text.startsWith(history.after)) return null;
+    const suffix = text.slice(history.after.length);
+    if (!suffix.trim() || proseForDiff(suffix).trim()) return null;
+    return history.before + suffix;
+}
 export function writeHistory(message, branch, before, after, changes) {
     const current = message.extra?.[HISTORY_KEY];
     const next = before === after ? null : { version: 1, branch: branch.key, before, after, changes };

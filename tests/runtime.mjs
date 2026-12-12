@@ -181,3 +181,223 @@ test('a chat switch in a rendering callback stops the batch and never saves the 
     const f=fixture('甲','乙');f.host.chat.push(f.message('甲'),f.message('甲'));f.bus.on(types.MESSAGE_UPDATED,()=>{f.host.chat=[];f.host.chatId='other'});
     const result=await f.cleaner.cleanRecent();assert.equal(result.status,'stale');assert.equal(f.saves,0);f.cleaner.dispose();
 });
+
+test('appending prose by hand invalidates the old cleanup source even after reload', async () => {
+    const f = fixture('小明', '小林');
+    f.host.chat.push(f.message('小明'));
+    await f.cleaner.cleanRecent();
+    const edited = '小林是我手写的名字。';
+    f.host.chat[0].mes = edited;
+    f.host.chat[0].swipes[0] = edited;
+    await f.bus.emit(types.MESSAGE_EDITED, 0);
+    f.host.chat = structuredClone(f.host.chat);
+    activePreset(f.state).rules[0].subRules[0].replacements = ['小李'];
+    await f.cleaner.cleanRecent();
+    assert.equal(f.host.chat[0].mes, edited);
+    assert.equal(f.host.chat[0].swipes[0], edited);
+    f.cleaner.dispose();
+});
+
+test('an empty, disabled or unrelated preset cannot revert a previous cleanup', async () => {
+    const f = fixture('甲', '乙');
+    const message = f.message('甲');
+    f.host.chat.push(message);
+    await f.cleaner.cleanRecent();
+    const clean = structuredClone(message);
+    const preset = activePreset(f.state);
+    const group = preset.rules[0];
+    group.enabled = false;
+    assert.match((await f.cleaner.cleanRecent()).message, /没有启用的规则/);
+    group.enabled = true;
+    group.subRules[0].enabled = false;
+    assert.equal((await f.cleaner.cleanRecent()).status, 'empty');
+    group.subRules[0].enabled = true;
+    group.subRules[0].targets = ['丙'];
+    assert.equal((await f.cleaner.cleanRecent()).status, 'unchanged');
+    preset.rules = [];
+    assert.equal((await f.cleaner.cleanRecent()).status, 'empty');
+    assert.deepEqual(message, clean);
+    assert.equal(f.saves, 1);
+    f.cleaner.dispose();
+});
+
+test('a single confirmed restoration keeps protected data, the other Swipe and other replies intact', async () => {
+    const f = fixture('甲', '乙');
+    const message = f.message('甲');
+    message.swipes.push('其他甲');
+    const other = f.message('甲');
+    f.host.chat.push(message, other);
+    await f.cleaner.cleanRecent({ limit: 2 });
+    const previousOther = structuredClone(other);
+    const suffix = '\n<StatusPlaceHolderImpl/>';
+    message.mes += suffix;
+    message.swipes[0] = message.mes;
+    const selection = { index: 0, message, branchKey: 'swipe:0', history: getHistory(message) };
+    const result = await f.cleaner.restoreOriginal(selection);
+    assert.equal(result.status, 'applied');
+    assert.equal(message.mes, '甲' + suffix);
+    assert.deepEqual(message.swipes, [message.mes, '其他甲']);
+    assert.equal(getHistory(message), null);
+    assert.equal(message.swipe_info[0].extra.veridis_lite, undefined);
+    assert.equal(message.swipe_info[0].extra.keep, true);
+    assert.deepEqual(other, previousOther);
+    assert.equal((await f.cleaner.restoreOriginal(selection)).status, 'stale');
+    assert.equal(f.saves, 2);
+    f.cleaner.dispose();
+});
+
+test('restoration rejects a stale message, edited content, a new Swipe or a busy host', async () => {
+    const f = fixture('甲', '乙');
+    const message = f.message('甲');
+    f.host.chat.push(message);
+    await f.cleaner.cleanRecent();
+    const selection = { index: 0, message, branchKey: 'swipe:0', history: getHistory(message) };
+    await f.start();
+    assert.equal((await f.cleaner.restoreOriginal(selection)).status, 'busy');
+    await f.end();
+    message.mes = '乙，已编辑';
+    assert.equal((await f.cleaner.restoreOriginal(selection)).status, 'stale');
+    assert.equal(message.mes, '乙，已编辑');
+    message.swipes.push('乙');
+    message.mes = '乙';
+    message.swipe_id = 1;
+    assert.equal((await f.cleaner.restoreOriginal(selection)).status, 'stale');
+    message.swipe_id = 0;
+    f.host.chat.unshift(f.message('前一条'));
+    assert.equal((await f.cleaner.restoreOriginal(selection)).status, 'stale');
+    assert.equal(message.mes, '乙');
+    assert.equal(f.saves, 1);
+    f.cleaner.dispose();
+});
+
+test('failed restoration can be retried from the same comparison', async () => {
+    const f = fixture('甲', '乙');
+    const message = f.message('甲');
+    f.host.chat.push(message);
+    await f.cleaner.cleanRecent();
+    const restore = () => f.cleaner.restoreOriginal({ index: 0, message, branchKey: 'swipe:0', history: getHistory(message) });
+    message.extra.display_text = '当前显示';
+    message.swipe_info[0].extra.display_text = '当前分支显示';
+    const save = f.host.saveChat;
+    f.host.saveChat = async () => { throw Error('offline'); };
+    assert.equal((await restore()).status, 'save-failed');
+    assert.equal(message.mes, '乙');
+    assert.equal(message.swipes[0], '乙');
+    assert.equal(getHistory(message).before, '甲');
+    assert.equal(message.extra.display_text, '当前显示');
+    assert.equal(message.swipe_info[0].extra.display_text, '当前分支显示');
+    f.host.saveChat = save;
+    assert.equal((await restore()).status, 'applied');
+    assert.equal(message.mes, '甲');
+    f.cleaner.dispose();
+});
+
+test('a renderer suffix does not make duplicate receipts clean the same text twice', async () => {
+    const f = fixture('暖', '暖暖');
+    const message = f.message('暖');
+    f.host.chat.push(message);
+    f.bus.on(types.MESSAGE_UPDATED, () => { message.mes += '\n<StatusPlaceHolderImpl/>'; });
+    await f.receipt(0);
+    await f.tick();
+    await f.receipt(0);
+    await f.tick();
+    f.host.chat = structuredClone(f.host.chat);
+    await f.receipt(0);
+    await f.tick();
+    assert.equal(f.host.chat[0].mes, '暖暖\n<StatusPlaceHolderImpl/>');
+    assert.equal(f.saves, 1);
+    f.cleaner.dispose();
+});
+
+test('a failed save after a renderer-only change retries the write without a second render', async () => {
+    const f = fixture('甲', '乙');
+    const message = f.message('普通正文');
+    message.extra.display_text = '原显示';
+    f.host.chat.push(message);
+    f.bus.on(types.MESSAGE_UPDATED, () => { message.mes += '<StatusPlaceHolderImpl/>'; });
+    const save = f.host.saveChat;
+    f.host.saveChat = async () => { throw Error('offline'); };
+    assert.equal((await f.cleaner.cleanRecent()).status, 'save-failed');
+    f.host.saveChat = save;
+    assert.equal((await f.cleaner.cleanRecent()).status, 'saved');
+    assert.equal(message.mes, '普通正文<StatusPlaceHolderImpl/>');
+    assert.equal(message.extra.display_text, '原显示');
+    assert.equal(f.saves, 1);
+    f.cleaner.dispose();
+});
+
+test('an unready Swipe is reported even when all other replies are unchanged', async () => {
+    const f = fixture();
+    f.host.chat.push(f.message('普通正文'), { ...f.message('极其'), swipes: [] });
+    const result = await f.cleaner.cleanRecent({ limit: 2 });
+    assert.equal(result.skipped, 1);
+    assert.match(result.message, /已检查 1 楼.*跳过 1 楼/);
+    assert.equal(f.saves, 0);
+    f.cleaner.dispose();
+});
+
+test('editing the second queued reply during the first render cancels the stale task', async () => {
+    const f = fixture('甲', '乙');
+    const next = f.message('甲');
+    f.host.chat.push(f.message('甲'), next);
+    await f.receipt(0);
+    await f.receipt(1);
+    f.bus.on(types.MESSAGE_UPDATED, async index => {
+        if (index !== 0) return;
+        next.mes = '手改甲';
+        next.swipes[0] = next.mes;
+        await f.bus.emit(types.MESSAGE_EDITED, 1);
+    });
+    await f.tick();
+    assert.equal(next.mes, '手改甲');
+    assert.equal(f.saves, 1);
+    f.cleaner.dispose();
+});
+
+test('switching chats during host formatting cancels the renderer notification', async () => {
+    const f = fixture();
+    f.host.chat.push(f.message('极其'));
+    f.host.updateMessageBlock = () => { f.host.chat = [f.message('另一聊天')]; };
+    let notifications = 0;
+    f.bus.on(types.MESSAGE_UPDATED, () => notifications++);
+    assert.equal((await f.cleaner.cleanRecent()).status, 'stale');
+    assert.equal(notifications, 0);
+    assert.equal(f.saves, 0);
+    f.cleaner.dispose();
+});
+
+test('a late continuation without a start event only processes an identifiable suffix', async () => {
+    const f = fixture('a', 'aa');
+    const message = f.message('a');
+    f.host.chat.push(message);
+    await f.receipt(0);
+    await f.tick();
+    message.mes += ' a';
+    await f.receipt(0, 'continue');
+    await f.tick();
+    assert.equal(message.mes, 'aa aa');
+    assert.equal(getHistory(message).before, 'a a');
+    f.host.chat.push(f.message('aa a'));
+    await f.receipt(1, 'continue');
+    await f.tick();
+    assert.equal(f.host.chat[1].mes, 'aa a');
+    assert.match(f.warnings[0].message, /续写起点/);
+    f.cleaner.dispose();
+});
+
+test('a continuation cannot cross to a different Swipe with the same prefix', async () => {
+    const f = fixture('甲', '乙');
+    const message = f.message('甲');
+    f.host.chat.push(message);
+    await f.start('continue');
+    message.swipes.push('甲新甲');
+    message.swipe_id = 1;
+    message.mes = message.swipes[1];
+    await f.bus.emit(types.MESSAGE_SWIPED, 0);
+    await f.receipt(0, 'continue');
+    await f.end();
+    await f.tick();
+    assert.deepEqual(message.swipes, ['甲', '甲新甲']);
+    assert.equal(f.saves, 0);
+    f.cleaner.dispose();
+});

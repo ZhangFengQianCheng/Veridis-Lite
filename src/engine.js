@@ -52,7 +52,11 @@ export function compileTarget(target, mode = 'text') {
 export function validateRule(rule) {
     if (!['text', 'simple', 'regex'].includes(rule.mode)) throw new Error('未知的匹配方式。');
     if (!Array.isArray(rule.targets) || !rule.targets.length) throw new Error('至少填写一个匹配项。');
-    for (const target of rule.targets) compileTarget(target, rule.mode);
+    if (rule.mode === 'text') {
+        if (rule.targets.some(target => typeof target !== 'string' || !target.length)) throw new Error('匹配内容不能为空。');
+        return [];
+    }
+    return rule.targets.map(target => compileTarget(target, rule.mode));
 }
 
 // Preserve the upstream replacement syntax: $1..$99 and \n / \r / \t / \\.
@@ -65,7 +69,7 @@ export function expandReplacement(template, captures) {
 
 export function compileRules(groups = []) {
     const processors = [], errors = [];
-    // Adjacent literal rules share one longest-first pass, as in the upstream engine.
+    // Literal rules share one longest-first pass, as in the upstream engine.
     // Replacements from earlier literal rules are not fed into later literal rules.
     const literals = new Map();
     for (const [gi, group] of groups.entries()) {
@@ -73,11 +77,11 @@ export function compileRules(groups = []) {
         for (const [ri, rule] of group.subRules.entries()) {
             if (rule.enabled === false) continue;
             try {
-                validateRule(rule);
+                const patterns = validateRule(rule);
                 if (rule.mode === 'text') {
                     for (const target of rule.targets) literals.set(target, rule.replacements);
                 } else {
-                    for (const target of rule.targets) processors.push({ regex: compileTarget(target, rule.mode), rule });
+                    for (const regex of patterns) processors.push({ regex, rule });
                 }
             } catch (error) { errors.push({ group: gi, rule: ri, message: error.message }); }
         }

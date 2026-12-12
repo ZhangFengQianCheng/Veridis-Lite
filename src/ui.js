@@ -1,5 +1,5 @@
 import { activePreset, clone, exportPreset, id, importPreset, newRule, normalizeTheme, uniqueName } from './model.js';
-import { compileRules, validateRule } from './engine.js';
+import { validateRule } from './engine.js';
 import { icon } from './icons.js';
 
 const html = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -7,6 +7,7 @@ const labels = { text: '普通文本', simple: '简易组合', regex: '正则表
 const tags = { simple: '组合', regex: '正则' };
 const button = (action, text, extra = '') => `<button type="button" data-action="${action}" ${extra}>${text}</button>`;
 const labelled = (name, text) => `${icon(name)}<span>${text}</span>`;
+const SEARCH_PAGE_SIZE = 40;
 
 // The palette is chosen by an attribute on <html>, so every Lite dialog
 // (including the comparison window) follows the same setting.
@@ -28,12 +29,28 @@ function dialog(className, content) {
 
 export function createUI({ state, save, notify, cleanRecent, showComparison }) {
     let main, search = '', expanded = new Set();
+    const searchLimits = new Map();
+    const ruleErrors = new WeakMap();
+    const searchText = new WeakMap();
     const preset = () => activePreset(state);
     const groupById = groupId => preset()?.rules.find(g => g.id === groupId);
     const persist = () => { save(); if (main?.open) render(); };
     const cleanupHint = () => `最近 ${state.manualCleanLimit ?? 1} 条助手回复 · 当前 Swipe`;
 
-    function ruleRow(group, rule, error) {
+    // Editing replaces the rule object. Enabling or disabling it keeps the same text.
+    function matchesSearch(rule, query) {
+        if (!searchText.has(rule)) {
+            searchText.set(rule, [...rule.targets, ...rule.replacements, rule.remark].join('\n').toLocaleLowerCase());
+        }
+        return searchText.get(rule).includes(query);
+    }
+
+    function ruleRow(group, rule) {
+        if (!ruleErrors.has(rule)) {
+            try { validateRule(rule); ruleErrors.set(rule, ''); }
+            catch (error) { ruleErrors.set(rule, error.message); }
+        }
+        const error = ruleErrors.get(rule);
         const many = rule.replacements.length > 1;
         return `<div class="vrl-rule-row ${rule.enabled ? '' : 'vrl-rule-off'}" data-rule="${html(rule.id)}">
             <label class="vrl-check"><input type="checkbox" class="vrl-checkbox" data-toggle-rule="${html(rule.id)}" ${rule.enabled ? 'checked' : ''} aria-label="启用规则 ${html(rule.targets[0])}"></label>
@@ -47,14 +64,19 @@ export function createUI({ state, save, notify, cleanRecent, showComparison }) {
         </div>`;
     }
 
-    function groupCard(group) {
-        const query = search.trim().toLocaleLowerCase();
-        const groupMatches = group.name.toLocaleLowerCase().includes(query);
-        const rows = group.subRules.filter(rule => !query || groupMatches
-            || [...rule.targets, ...rule.replacements, rule.remark].join('\n').toLocaleLowerCase().includes(query));
-        if (query && !groupMatches && !rows.length) return '';
-        const visible = query || expanded.has(group.id) ? rows : rows.slice(0, 3);
-        const invalid = new Map(compileRules([{ ...group, enabled: true, subRules: group.subRules.map(r => ({...r, enabled: true})) }]).errors.map(error => [group.subRules[error.rule].id, error.message]));
+    function groupCard(group, query) {
+        const groupMatches = !query || group.name.toLocaleLowerCase().includes(query);
+        const rows = groupMatches ? group.subRules : group.subRules.filter(rule => matchesSearch(rule, query));
+        if (!groupMatches && !rows.length) return '';
+        const limit = query ? searchLimits.get(group.id) ?? SEARCH_PAGE_SIZE : expanded.has(group.id) ? rows.length : 3;
+        const visible = rows.slice(0, limit);
+        const remaining = rows.length - visible.length;
+        let more = '';
+        if (query && remaining > 0) {
+            more = button('more-results', `再显示 ${Math.min(SEARCH_PAGE_SIZE, remaining)} 条（剩余 ${remaining} 条）`, `class="vrl-expand" data-id="${html(group.id)}"`);
+        } else if (!query && rows.length > 3) {
+            more = button('expand', expanded.has(group.id) ? '收起' : `展开其余 ${remaining} 条`, `class="vrl-expand" data-id="${html(group.id)}"`);
+        }
         return `<section class="vrl-card ${group.enabled ? '' : 'vrl-disabled'}" data-group="${html(group.id)}">
             <div class="vrl-card-head"><label class="vrl-check"><input type="checkbox" class="vrl-checkbox" data-toggle-group="${html(group.id)}" ${group.enabled ? 'checked' : ''} aria-label="启用分组 ${html(group.name)}"></label>
                 ${button('edit-group', html(group.name), `class="vrl-group-title" data-id="${html(group.id)}"`)}
@@ -66,8 +88,8 @@ export function createUI({ state, save, notify, cleanRecent, showComparison }) {
                     ${button('delete-group', '删除分组', `class="vrl-danger" data-id="${html(group.id)}"`)}
                 </div></details>
             </div>
-            <div class="vrl-rules">${visible.map(rule => ruleRow(group, rule, invalid.get(rule.id))).join('') || '<div class="vrl-card-empty">这个分组还没有规则。</div>'}</div>
-            ${!query && rows.length > 3 ? button('expand', expanded.has(group.id) ? '收起' : `展开其余 ${rows.length - 3} 条`, `class="vrl-expand" data-id="${html(group.id)}"`) : ''}
+            <div class="vrl-rules">${visible.map(rule => ruleRow(group, rule)).join('') || '<div class="vrl-card-empty">这个分组还没有规则。</div>'}</div>
+            ${more}
         </section>`;
     }
 
@@ -78,8 +100,9 @@ export function createUI({ state, save, notify, cleanRecent, showComparison }) {
             area.innerHTML = '<div class="vrl-empty"><strong>暂无预设</strong><p>新建预设，或导入预设 JSON 后开始配置规则。</p></div>';
             return;
         }
-        const cards = current.rules.map(groupCard).join('');
-        area.innerHTML = cards || (search
+        const query = search.trim().toLocaleLowerCase();
+        const cards = current.rules.map(group => groupCard(group, query)).join('');
+        area.innerHTML = cards || (query
             ? '<div class="vrl-empty"><strong>没有找到匹配的规则</strong><p>试试匹配词、替换词或备注。</p></div>'
             : `<div class="vrl-empty"><strong>还没有规则组</strong><p>添加一个规则组，再往里面添加替换规则。</p>${button('add-group', labelled('plus', '添加规则组'))}</div>`);
     }
@@ -171,7 +194,7 @@ export function createUI({ state, save, notify, cleanRecent, showComparison }) {
     function editRule(groupId, ruleId) {
         const group = groupById(groupId), existing = group?.subRules.find(rule => rule.id === ruleId);
         if (!group) return;
-        const draft = clone(existing || newRule());
+        const draft = existing || newRule();
         const targetsText = draft.targets.join('\n'), replacementsText = draft.replacements.join('\n');
         const modal = dialog('vrl-rule-dialog', `<form><header><div><span class="vrl-eyebrow">${html(group.name)}</span><h3>${existing ? '编辑规则' : '添加规则'}</h3></div>${button('close', icon('xmark'), 'class="vrl-icon" aria-label="关闭规则编辑" title="关闭"')}</header>
             <div class="vrl-form-body">
@@ -201,14 +224,19 @@ export function createUI({ state, save, notify, cleanRecent, showComparison }) {
         modal.addEventListener('cancel', event => { if (changed() && !confirm('这条规则还没保存，放弃修改？')) event.preventDefault(); });
         form.onsubmit = event => {
             event.preventDefault();
-            draft.mode = form.elements.mode.value;
-            draft.targets = form.elements.targets.value === targetsText ? draft.targets : form.elements.targets.value.split(/\r?\n/).filter(line => line.length > 0);
-            draft.replacements = form.elements.replacements.value === replacementsText ? draft.replacements : form.elements.replacements.value.split(/\r?\n/).filter(line => line.length > 0);
-            draft.remark = form.elements.remark.value; draft.enabled = form.elements.enabled.checked;
-            try { validateRule(draft); }
+            const { mode, targets, replacements, remark, enabled } = form.elements;
+            const candidate = {
+                ...draft,
+                mode: mode.value,
+                targets: targets.value === targetsText ? draft.targets : targets.value.split(/\r?\n/).filter(Boolean),
+                replacements: replacements.value === replacementsText ? draft.replacements : replacements.value.split(/\r?\n/).filter(Boolean),
+                remark: remark.value,
+                enabled: enabled.checked,
+            };
+            try { validateRule(candidate); }
             catch (error) { modal.querySelector('#vrl-rule-error').textContent = error.message; return; }
-            if (existing) group.subRules[group.subRules.findIndex(rule => rule.id === ruleId)] = draft;
-            else group.subRules.push(draft);
+            if (existing) group.subRules[group.subRules.indexOf(existing)] = candidate;
+            else group.subRules.push(candidate);
             expanded.add(groupId); persist(); modal.close();
         };
         modal.addEventListener('close', () => modal.remove(), { once: true });
@@ -253,8 +281,6 @@ export function createUI({ state, save, notify, cleanRecent, showComparison }) {
             if (file.size > 10 * 1024 * 1024) throw new Error('预设文件不能超过 10 MiB。');
             const { preset: imported, skipped } = importPreset(JSON.parse(await file.text()), file.name.replace(/\.json$/i, ''));
             imported.name = uniqueName(state, imported.name);
-            const errors = compileRules(imported.rules.map(g => ({ ...g, enabled: true, subRules: g.subRules.map(r => ({ ...r, enabled: true })) }))).errors;
-            if (errors.length) throw new Error(`第 ${errors[0].group + 1} 组、第 ${errors[0].rule + 1} 条规则无效：${errors[0].message}`);
             state.presets.push(imported); state.activePresetId = imported.id; search = ''; main.querySelector('#vrl-search').value = ''; expanded.clear(); persist();
             notify(`已导入“${imported.name}”${skipped ? `，跳过 ${skipped} 条旧版 AI 规则` : ''}。`, 'success');
         } catch (error) { notify(`导入失败：${error.message}`, 'error'); }
@@ -312,6 +338,11 @@ export function createUI({ state, save, notify, cleanRecent, showComparison }) {
         }
         if (action === 'clear-search') { search = ''; main.querySelector('#vrl-search').value = ''; renderGroups(); main.querySelector('#vrl-search').focus(); }
         if (action === 'expand') { expanded.has(target.dataset.id) ? expanded.delete(target.dataset.id) : expanded.add(target.dataset.id); renderGroups(); }
+        if (action === 'more-results') {
+            const groupId = target.dataset.id;
+            searchLimits.set(groupId, (searchLimits.get(groupId) ?? SEARCH_PAGE_SIZE) + SEARCH_PAGE_SIZE);
+            renderGroups();
+        }
         if (action === 'add-rule') editRule(target.dataset.id);
         if (action === 'edit-rule') editRule(target.dataset.groupId, target.dataset.id);
         if (action === 'delete-group') {
@@ -378,7 +409,11 @@ export function createUI({ state, save, notify, cleanRecent, showComparison }) {
             });
             main.querySelector('#vrl-enabled').onchange = event => { state.enabled = event.target.checked; persist(); };
             main.querySelector('#vrl-preset').onchange = event => { state.activePresetId = event.target.value; expanded.clear(); persist(); };
-            main.querySelector('#vrl-search').oninput = event => { search = event.target.value; renderGroups(); };
+            main.querySelector('#vrl-search').oninput = event => {
+                search = event.target.value;
+                searchLimits.clear();
+                renderGroups();
+            };
             main.querySelector('#vrl-file').onchange = async event => { const file = event.target.files[0]; event.target.value = ''; if (file) await importFile(file); };
         }
         render(); if (!main.open) main.showModal();
