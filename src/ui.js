@@ -56,7 +56,7 @@ export function createUI({ state, save, notify, cleanRecent, showComparison }) {
             <label class="vrl-check"><input type="checkbox" class="vrl-checkbox" data-toggle-rule="${html(rule.id)}" ${rule.enabled ? 'checked' : ''} aria-label="启用规则 ${html(rule.targets[0])}"></label>
             <div class="vrl-rule-source"><div class="vrl-rule-text">${tags[rule.mode] ? `<span class="vrl-mode" title="${labels[rule.mode]}">${tags[rule.mode]}</span>` : ''}${html(rule.targets.join(' / '))}</div>${rule.remark ? `<small>${html(rule.remark)}</small>` : ''}${error ? `<small class="vrl-error">${html(error)}</small>` : ''}</div>
             <span class="vrl-arrow" aria-hidden="true">→</span>
-            <div class="vrl-rule-destination"><div class="vrl-rule-text ${rule.replacements.length ? '' : 'vrl-muted'}">${rule.replacements.length ? html(rule.replacements.join(' / ')) : '删除'}</div>${many ? `<small>随机替换 · ${rule.replacements.length} 个候选</small>` : ''}</div>
+            <div class="vrl-rule-destination"><div class="vrl-rule-text ${rule.replacements.length ? '' : 'vrl-muted vrl-delete-pill'}">${rule.replacements.length ? html(rule.replacements.join(' / ')) : '删除'}</div>${many ? `<small>随机替换 · ${rule.replacements.length} 个候选</small>` : ''}</div>
             <div class="vrl-row-actions">
                 ${button('delete-inline-rule', icon('trash-can'), `class="vrl-icon vrl-delete-rule" data-group-id="${html(group.id)}" data-id="${html(rule.id)}" aria-label="删除规则 ${html(rule.targets[0])}" title="删除"`)}
                 ${button('edit-rule', icon('pen'), `class="vrl-icon" data-group-id="${html(group.id)}" data-id="${html(rule.id)}" aria-label="编辑规则 ${html(rule.targets[0])}" title="编辑"`)}
@@ -97,14 +97,14 @@ export function createUI({ state, save, notify, cleanRecent, showComparison }) {
         const area = main.querySelector('#vrl-groups');
         const current = preset();
         if (!current) {
-            area.innerHTML = '<div class="vrl-empty"><strong>暂无预设</strong><p>新建预设，或导入预设 JSON 后开始配置规则。</p></div>';
+            area.innerHTML = `<div class="vrl-empty"><span class="vrl-empty-icon" aria-hidden="true">${icon('layers')}</span><strong>暂无预设</strong><p>新建预设，或导入预设 JSON 后开始配置规则。</p></div>`;
             return;
         }
         const query = search.trim().toLocaleLowerCase();
         const cards = current.rules.map(group => groupCard(group, query)).join('');
         area.innerHTML = cards || (query
-            ? '<div class="vrl-empty"><strong>没有找到匹配的规则</strong><p>试试匹配词、替换词或备注。</p></div>'
-            : `<div class="vrl-empty"><strong>还没有规则组</strong><p>添加一个规则组，再往里面添加替换规则。</p>${button('add-group', labelled('plus', '添加规则组'))}</div>`);
+            ? `<div class="vrl-empty"><span class="vrl-empty-icon" aria-hidden="true">${icon('magnifying-glass')}</span><strong>没有找到匹配的规则</strong><p>试试匹配词、替换词或备注。</p></div>`
+            : `<div class="vrl-empty"><span class="vrl-empty-icon" aria-hidden="true">${icon('layers')}</span><strong>还没有规则组</strong><p>添加一个规则组，再往里面添加替换规则。</p>${button('add-group', labelled('plus', '添加规则组'))}</div>`);
     }
 
     function render() {
@@ -385,7 +385,7 @@ export function createUI({ state, save, notify, cleanRecent, showComparison }) {
                             ${button('add-group', labelled('plus', '添加规则组'), 'aria-label="添加规则组" title="添加规则组"')}
                         </div>
                     </div>
-                    <div id="vrl-search-wrap" class="vrl-search" hidden><input id="vrl-search" type="search" placeholder="搜索匹配词、替换词、备注或分组" aria-label="搜索规则">${button('clear-search', icon('xmark'), 'class="vrl-icon" aria-label="清空搜索" title="清空"')}</div>
+                    <div id="vrl-search-wrap" class="vrl-search" hidden>${icon('magnifying-glass')}<input id="vrl-search" type="search" placeholder="搜索匹配词、替换词、备注或分组" aria-label="搜索规则">${button('clear-search', icon('xmark'), 'class="vrl-icon" aria-label="清空搜索" title="清空"')}</div>
                     <div id="vrl-groups"></div>
                 </section>
             </div>
